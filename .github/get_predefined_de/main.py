@@ -202,6 +202,33 @@ def release_asset_download_url(asset, repo_owner, repo_name, tag_name):
     return ""
 
 
+def github_token():
+    """Token for api.github.com, without logging the secret."""
+    for name in ("GITHUB_TOKEN", "GH_TOKEN"):
+        token = os.environ.get(name, "").strip()
+        if token:
+            return token
+    return ""
+
+
+def github_api_headers(headers=None):
+    """
+    Headers for api.github.com only.
+
+    Unauthenticated calls share a 60-request hourly limit per IP. GitHub
+    Actions runners already exhaust that limit, so the workflow token is
+    required there. Release zip downloads stay on github.com and do not use
+    this header, which keeps the token off the asset host.
+    """
+    api_headers = dict(headers or {})
+    api_headers.setdefault("Accept", "application/vnd.github+json")
+    api_headers.setdefault("X-GitHub-Api-Version", "2022-11-28")
+    token = github_token()
+    if token and "Authorization" not in api_headers:
+        api_headers["Authorization"] = f"Bearer {token}"
+    return api_headers
+
+
 def fetch_github_releases(repo_owner, repo_name, headers):
     """
     Fetches the list of releases from a GitHub repository.
@@ -211,7 +238,7 @@ def fetch_github_releases(repo_owner, repo_name, headers):
     """
     releases_url = f"https://api.github.com/repos/{repo_owner}/{repo_name}/releases"
     try:
-        response = requests.get(releases_url, headers=headers)
+        response = requests.get(releases_url, headers=github_api_headers(headers))
         response.raise_for_status()  # Raise an exception for HTTP errors
         resolved_owner, resolved_name = github_repo_from_api_url(response.url)
         releases = response.json()
@@ -222,8 +249,14 @@ def fetch_github_releases(repo_owner, repo_name, headers):
             return [], resolved_owner, resolved_name
         return releases, resolved_owner, resolved_name
     except Exception as e:
+        detail = str(e)
+        if not github_token() and "rate limit" in detail.lower():
+            detail += (
+                ". Unauthenticated GitHub API requests are limited to 60 per hour. "
+                "Set GITHUB_TOKEN for this run."
+            )
         logging.error(
-            f"Failed to fetch releases for repository {repo_owner}/{repo_name}. Error: {e}"
+            f"Failed to fetch releases for repository {repo_owner}/{repo_name}. Error: {detail}"
         )
         return [], "", ""
 
@@ -612,6 +645,14 @@ def select_designs_for_catalog(designs):
 
 def get_design_examples(options):
     all_list_json = []
+
+    if github_token():
+        logging.info("Using a GitHub token for api.github.com requests.")
+    else:
+        logging.warning(
+            "No GITHUB_TOKEN or GH_TOKEN is set. "
+            "api.github.com requests are limited to 60 per hour for this IP."
+        )
 
     predefined_urls = get_predefined_url()
     url_details = extract_url_details(predefined_urls)
