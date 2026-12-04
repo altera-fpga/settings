@@ -44,6 +44,10 @@ jobs:
           sudo apt install -y gh
 
       - name: Get Predefined Design Examples
+        env:
+          # Authenticates api.github.com. The default unauthenticated limit is
+          # 60 requests per hour per runner IP, which this job exceeds.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python .github/get_predefined_de/main.py
 
       - name: Create Pull Request if Changes
