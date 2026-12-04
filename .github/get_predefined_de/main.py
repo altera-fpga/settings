@@ -205,23 +205,27 @@ def release_asset_download_url(asset, repo_owner, repo_name, tag_name):
 def fetch_github_releases(repo_owner, repo_name, headers):
     """
     Fetches the list of releases from a GitHub repository.
+
+    Also returns the owner and name GitHub actually served. A renamed repository
+    redirects this request, and the final URL is the current repository.
     """
     releases_url = f"https://api.github.com/repos/{repo_owner}/{repo_name}/releases"
     try:
         response = requests.get(releases_url, headers=headers)
         response.raise_for_status()  # Raise an exception for HTTP errors
+        resolved_owner, resolved_name = github_repo_from_api_url(response.url)
         releases = response.json()
         if not isinstance(releases, list):
             logging.error(
                 f"Unexpected releases payload for repository {repo_owner}/{repo_name}."
             )
-            return []
-        return releases
+            return [], resolved_owner, resolved_name
+        return releases, resolved_owner, resolved_name
     except Exception as e:
         logging.error(
             f"Failed to fetch releases for repository {repo_owner}/{repo_name}. Error: {e}"
         )
-        return []
+        return [], "", ""
 
 
 def process_github_url(url_detail):
@@ -230,9 +234,24 @@ def process_github_url(url_detail):
     """
     list_json = []
 
-    releases = fetch_github_releases(
+    releases, resolved_owner, resolved_name = fetch_github_releases(
         url_detail["repo_owner"], url_detail["repo_name"], url_detail["headers"]
     )
+    # Keep the listed owner/name for image rewriting. Download URLs come from
+    # browser_download_url, which already uses the repository GitHub serves.
+    # The resolved name is recorded so a later predefined URL for this same
+    # repository can be skipped.
+    if not resolved_owner or not resolved_name:
+        resolved_owner = url_detail["repo_owner"]
+        resolved_name = url_detail["repo_name"]
+    url_detail["resolved_owner"] = resolved_owner
+    url_detail["resolved_name"] = resolved_name
+    requested = f"{url_detail['repo_owner']}/{url_detail['repo_name']}"
+    resolved = f"{resolved_owner}/{resolved_name}"
+    if resolved_owner and resolved_name and requested.casefold() != resolved.casefold():
+        logging.info(
+            f"{url_detail['url']} redirects to {resolved}. Scanning that repository."
+        )
 
     for release in releases:
         tag_name = release.get("tag_name", "<unknown>")
@@ -353,19 +372,27 @@ def process_non_github_url(url_detail):
     return list_json
 
 
+def github_repo_from_url(url):
+    """Return (owner, name) from a github.com repository URL, or ("", "")."""
+    path_parts = [part for part in urlparse(url).path.split("/") if part]
+    if len(path_parts) >= 2:
+        return path_parts[0], path_parts[1]
+    return "", ""
+
+
+def github_repo_from_api_url(url):
+    """Return (owner, name) from an api.github.com repository URL, or ("", "")."""
+    path_parts = [part for part in urlparse(url).path.split("/") if part]
+    # /repos/{owner}/{repo}/releases
+    if len(path_parts) >= 3 and path_parts[0] == "repos":
+        return path_parts[1], path_parts[2]
+    return "", ""
+
+
 def extract_url_details(urls):
     urls_details = []
     for url in urls:
-        parsed_url = urlparse(url)
-        path_parts = parsed_url.path.lstrip("/").split("/")
-
-        if len(path_parts) >= 2:
-            repo_owner = path_parts[0]
-            repo_name = path_parts[1]
-        else:
-            repo_owner = ""
-            repo_name = ""
-
+        repo_owner, repo_name = github_repo_from_url(url)
         urls_details.append(
             {
                 "url": url,
@@ -404,6 +431,120 @@ def get_unique_urls(url_details):
             temp_list.append(item["url"])
             unique_list.append(item)
     return unique_list
+
+
+def repo_identity(repo_owner, repo_name):
+    """Case-insensitive owner/name key, or "" when either part is missing."""
+    if not repo_owner or not repo_name:
+        return ""
+    return f"{repo_owner}/{repo_name}".casefold()
+
+
+def remember_scanned_repo(scanned_repos, repo_owner, repo_name):
+    identity = repo_identity(repo_owner, repo_name)
+    if identity:
+        scanned_repos.add(identity)
+
+
+def repo_was_scanned(scanned_repos, repo_owner, repo_name):
+    identity = repo_identity(repo_owner, repo_name)
+    return bool(identity) and identity in scanned_repos
+
+
+def canonical_github_repo(url, repo_owner, repo_name):
+    """
+    Return the owner and name currently served for a github.com repository URL.
+
+    This follows the website redirect and does not call api.github.com, so it
+    does not spend the REST API rate limit. A failure keeps the listed name.
+    """
+    fallback = (repo_owner, repo_name)
+    if not url or not is_github(url):
+        return fallback
+    try:
+        response = requests.get(
+            url, allow_redirects=True, timeout=30, stream=True
+        )
+        try:
+            if response.status_code >= 400:
+                logging.warning(
+                    f"Could not resolve GitHub redirect for {url}: "
+                    f"HTTP {response.status_code}. Using {repo_owner}/{repo_name}."
+                )
+                return fallback
+            owner, name = github_repo_from_url(response.url)
+            final_url = response.url
+        finally:
+            response.close()
+        if owner and name and owner.casefold() not in _NON_REPO_PATHS:
+            return owner, name
+        logging.warning(
+            f"Could not resolve GitHub redirect for {url}: final URL was {final_url}. "
+            f"Using {repo_owner}/{repo_name}."
+        )
+    except Exception as e:
+        logging.warning(
+            f"Could not resolve GitHub redirect for {url}: {e}. "
+            f"Using {repo_owner}/{repo_name}."
+        )
+    return fallback
+
+
+# First path segment of a github.com URL that is not a repository owner.
+_NON_REPO_PATHS = {
+    "about",
+    "apps",
+    "collections",
+    "customer-stories",
+    "events",
+    "explore",
+    "features",
+    "login",
+    "marketplace",
+    "orgs",
+    "pricing",
+    "readme",
+    "session",
+    "sessions",
+    "settings",
+    "signup",
+    "sponsors",
+    "topics",
+}
+
+
+def redirects_to_scanned_repo(url_detail, scanned_repos):
+    """
+    Follow a GitHub rename and skip this URL when that repository was already scanned.
+
+    predefined_url.json can list both the old and current names. GitHub serves
+    them as one repository, so scanning each name would emit the same designs twice.
+    """
+    listed_owner = url_detail.get("repo_owner", "")
+    listed_name = url_detail.get("repo_name", "")
+    owner, name = canonical_github_repo(
+        url_detail.get("url", ""), listed_owner, listed_name
+    )
+    # Decide from names already confirmed by an earlier scan. Remembering this
+    # URL before its releases request succeeds would hide the current name when
+    # that request is the one that can still return designs.
+    scanned_owner = owner if owner else listed_owner
+    scanned_name = name if name else listed_name
+    if repo_was_scanned(scanned_repos, owner, name) or repo_was_scanned(
+        scanned_repos, listed_owner, listed_name
+    ):
+        listed = url_detail.get("url", "")
+        if repo_identity(owner, name) != repo_identity(listed_owner, listed_name):
+            logging.info(
+                f"Skipping {listed}: GitHub redirects it to "
+                f"{scanned_owner}/{scanned_name}, which was already scanned."
+            )
+        else:
+            logging.info(
+                f"Skipping {listed}: {scanned_owner}/{scanned_name} was already scanned."
+            )
+        return True
+    return False
 
 
 def is_empty_field(value):
@@ -475,6 +616,7 @@ def get_design_examples(options):
     predefined_urls = get_predefined_url()
     url_details = extract_url_details(predefined_urls)
     url_details = get_unique_urls(url_details)
+    scanned_repos = set()
 
     for url_detail in url_details:
         logging.info("----------------------------------------")
@@ -482,7 +624,19 @@ def get_design_examples(options):
 
         try:
             if is_github(url_detail["url"]):
+                if redirects_to_scanned_repo(url_detail, scanned_repos):
+                    continue
                 list_json = process_github_url(url_detail)
+                remember_scanned_repo(
+                    scanned_repos,
+                    url_detail.get("repo_owner", ""),
+                    url_detail.get("repo_name", ""),
+                )
+                remember_scanned_repo(
+                    scanned_repos,
+                    url_detail.get("resolved_owner", ""),
+                    url_detail.get("resolved_name", ""),
+                )
             else:
                 list_json = process_non_github_url(url_detail)
 
