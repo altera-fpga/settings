@@ -248,6 +248,23 @@ def fetch_github_releases(repo_owner, repo_name, headers):
             )
             return [], resolved_owner, resolved_name
         return releases, resolved_owner, resolved_name
+    except requests.HTTPError as e:
+        status = e.response.status_code if e.response is not None else None
+        if status == 404:
+            logging.warning(
+                f"Repository {repo_owner}/{repo_name} was not found. Skipping."
+            )
+            return [], "", ""
+        detail = str(e)
+        if not github_token() and "rate limit" in detail.lower():
+            detail += (
+                ". Unauthenticated GitHub API requests are limited to 60 per hour. "
+                "Set GITHUB_TOKEN for this run."
+            )
+        logging.error(
+            f"Failed to fetch releases for repository {repo_owner}/{repo_name}. Error: {detail}"
+        )
+        return [], "", ""
     except Exception as e:
         detail = str(e)
         if not github_token() and "rate limit" in detail.lower():
@@ -261,7 +278,29 @@ def fetch_github_releases(repo_owner, repo_name, headers):
         return [], "", ""
 
 
-def process_github_url(url_detail):
+_TRAILING_COMMA = re.compile(r",(\s*[}\]])")
+
+
+def parse_json_document(text):
+    """
+    Parse a catalog document.
+
+    Some release list.json files have a trailing comma. json.loads rejects
+    that, so retry once with those commas removed.
+    """
+    try:
+        return json.loads(text), False
+    except json.JSONDecodeError as first_error:
+        cleaned = _TRAILING_COMMA.sub(r"\1", text)
+        if cleaned == text:
+            raise first_error
+        try:
+            return json.loads(cleaned), True
+        except json.JSONDecodeError:
+            raise first_error
+
+
+def process_github_url(url_detail, scanned_repos=None):
     """
     Processes each release's assets to find and extend list.json content.
     """
@@ -270,11 +309,13 @@ def process_github_url(url_detail):
     releases, resolved_owner, resolved_name = fetch_github_releases(
         url_detail["repo_owner"], url_detail["repo_name"], url_detail["headers"]
     )
-    # Keep the listed owner/name for image rewriting. Download URLs come from
-    # browser_download_url, which already uses the repository GitHub serves.
-    # The resolved name is recorded so a later predefined URL for this same
-    # repository can be skipped.
-    if not resolved_owner or not resolved_name:
+    # The releases request often stays on the old repository name. Asset
+    # browser_download_url uses the name GitHub currently serves, which is
+    # what a later predefined URL must match to be skipped.
+    asset_owner, asset_name = canonical_repo_from_releases(releases)
+    if asset_owner and asset_name:
+        resolved_owner, resolved_name = asset_owner, asset_name
+    elif not resolved_owner or not resolved_name:
         resolved_owner = url_detail["repo_owner"]
         resolved_name = url_detail["repo_name"]
     url_detail["resolved_owner"] = resolved_owner
@@ -285,6 +326,13 @@ def process_github_url(url_detail):
         logging.info(
             f"{url_detail['url']} redirects to {resolved}. Scanning that repository."
         )
+    if scanned_repos is not None and repo_was_scanned(
+        scanned_repos, resolved_owner, resolved_name
+    ):
+        logging.info(
+            f"Skipping {url_detail['url']}: {resolved} was already scanned."
+        )
+        return []
 
     for release in releases:
         tag_name = release.get("tag_name", "<unknown>")
@@ -326,14 +374,21 @@ def process_github_url(url_detail):
                                 list_json_url, headers=headers
                             )
                             list_json_response.raise_for_status()  # Raise an exception for HTTP errors
-                            data = list_json_response.json()
+                            data, repaired = parse_json_document(
+                                list_json_response.text
+                            )
+                            if repaired:
+                                logging.warning(
+                                    f"Removed a trailing comma while reading {LIST_JSON} "
+                                    f"from release '{tag_name}'."
+                                )
                             list_json_by_release = get_design_examples_list(data)
                         except Exception as e:
-                            logging.error(
+                            logging.warning(
                                 f"Unable to fetch {LIST_JSON} from release '{tag_name}': {e}"
                             )
                 else:
-                    logging.error(f"Missing 'name' field in asset: {asset}")
+                    logging.warning(f"Missing 'name' field in asset: {asset}")
 
             # If list.json is found...
             if list_json_by_release:
@@ -371,7 +426,9 @@ def process_github_url(url_detail):
             )
 
     if not list_json:
-        logging.error(f"Unable to read any {LIST_JSON} in URL {url_detail['url']}")
+        logging.warning(
+            f"No {LIST_JSON} with design examples in {url_detail['url']}. Skipping."
+        )
 
     return list_json
 
@@ -419,6 +476,28 @@ def github_repo_from_api_url(url):
     # /repos/{owner}/{repo}/releases
     if len(path_parts) >= 3 and path_parts[0] == "repos":
         return path_parts[1], path_parts[2]
+    return "", ""
+
+
+def github_repo_from_release(release):
+    """Return the repository named by a release asset, or ("", "")."""
+    for asset in release.get("assets") or []:
+        if not isinstance(asset, dict):
+            continue
+        owner, name = github_repo_from_url(asset.get("browser_download_url") or "")
+        if owner and name:
+            return owner, name
+    return github_repo_from_url(release.get("html_url") or "")
+
+
+def canonical_repo_from_releases(releases):
+    """Return the repository GitHub serves for these releases, or ("", "")."""
+    for release in releases:
+        if not isinstance(release, dict):
+            continue
+        owner, name = github_repo_from_release(release)
+        if owner and name:
+            return owner, name
     return "", ""
 
 
@@ -667,7 +746,7 @@ def get_design_examples(options):
             if is_github(url_detail["url"]):
                 if redirects_to_scanned_repo(url_detail, scanned_repos):
                     continue
-                list_json = process_github_url(url_detail)
+                list_json = process_github_url(url_detail, scanned_repos)
                 remember_scanned_repo(
                     scanned_repos,
                     url_detail.get("repo_owner", ""),
