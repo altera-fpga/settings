@@ -9,7 +9,7 @@ import sys
 import logging
 import base64
 from pathlib import Path
-from urllib.parse import urlparse, parse_qs, urlunparse
+from urllib.parse import urlparse, parse_qs, urlunparse, quote
 
 
 VERSION = "1.0"
@@ -173,6 +173,35 @@ def get_design_examples_list(data):
     return data
 
 
+def release_asset_download_url(asset, repo_owner, repo_name, tag_name):
+    """
+    Public release URL for an asset.
+
+    GitHub's browser_download_url does not count against the REST API rate
+    limit. asset["url"] (api.github.com/.../releases/assets/<id>) does, and
+    Quartus downloads Q_DOWNLOAD_URL with no GitHub login.
+    """
+    browser_url = asset.get("browser_download_url")
+    if isinstance(browser_url, str) and browser_url.strip():
+        return browser_url.strip()
+
+    asset_name = asset.get("name")
+    if (
+        asset_name
+        and repo_owner
+        and repo_name
+        and tag_name
+        and tag_name != "<unknown>"
+    ):
+        tag = quote(str(tag_name), safe="")
+        name = quote(str(asset_name), safe="")
+        return (
+            f"https://github.com/{repo_owner}/{repo_name}"
+            f"/releases/download/{tag}/{name}"
+        )
+    return ""
+
+
 def fetch_github_releases(repo_owner, repo_name, headers):
     """
     Fetches the list of releases from a GitHub repository.
@@ -214,19 +243,33 @@ def process_github_url(url_detail):
             # Flow to get list.json from a release
             for asset in release.get("assets", []):
                 if "name" in asset:
-                    # Example: s10_pcie_devkit_blinking_led_stp.zip => https://api.github.com/repos/intel-sandbox/personal.kbrunham.fpga-partial-reconfig/releases/assets/159359041
-                    design_package_maps[asset["name"]] = asset["url"]
+                    # Example: s10_pcie_devkit_blinking_led_stp.zip =>
+                    # https://github.com/altera-fpga/<repo>/releases/download/<tag>/s10_pcie_devkit_blinking_led_stp.zip
+                    download_url = release_asset_download_url(
+                        asset,
+                        url_detail["repo_owner"],
+                        url_detail["repo_name"],
+                        tag_name,
+                    )
+                    if download_url:
+                        design_package_maps[asset["name"]] = download_url
+                    elif asset.get("url"):
+                        design_package_maps[asset["name"]] = asset["url"]
 
                     if asset["name"] == LIST_JSON:
-                        list_json_url = asset["url"]
-
-                        # Set the header - please read https://docs.github.com/en/rest/releases/assets
-                        headers = url_detail["headers"]
-                        headers[
-                            "Accept"
-                        ] = "application/octet-stream"  # This is required to download file
+                        list_json_url = design_package_maps.get(asset["name"], "")
+                        # Copy headers. The API asset URL is the only one that
+                        # requires Accept: application/octet-stream, and writing
+                        # that onto the shared headers would affect later calls.
+                        headers = dict(url_detail["headers"])
+                        if "api.github.com" in list_json_url:
+                            headers["Accept"] = "application/octet-stream"
 
                         try:
+                            if not list_json_url:
+                                raise ValueError(
+                                    f"No download URL for {LIST_JSON}"
+                                )
                             list_json_response = requests.get(
                                 list_json_url, headers=headers
                             )
