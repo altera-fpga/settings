@@ -35,7 +35,9 @@ else
     BASE_BRANCH="rel/$BRANCH"
 fi
 
-FILE_PATH=".github/get_predefined_de/catalog/list.json"
+# main.py writes the repo-root catalog. Quartus reads this file, not the
+# copy under .github/get_predefined_de/.
+FILE_PATH="catalog/list.json"
 
 # Blob id of the list.json that git add would commit.
 local_list_json_sha() {
@@ -61,8 +63,6 @@ list_json_sha_at_ref() {
     fi
 
     tree=$(gh api "repos/{owner}/{repo}/commits/${ref}" --jq .commit.tree.sha)
-    tree=$(gh api "repos/{owner}/{repo}/git/trees/${tree}" --jq '.tree[] | select(.path==".github") | .sha')
-    tree=$(gh api "repos/{owner}/{repo}/git/trees/${tree}" --jq '.tree[] | select(.path=="get_predefined_de") | .sha')
     tree=$(gh api "repos/{owner}/{repo}/git/trees/${tree}" --jq '.tree[] | select(.path=="catalog") | .sha')
     sha=$(gh api "repos/{owner}/{repo}/git/trees/${tree}" --jq '.tree[] | select(.path=="list.json") | .sha')
     printf '%s\n' "$sha"
